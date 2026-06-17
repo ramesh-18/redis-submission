@@ -1,0 +1,92 @@
+---
+- name: Install dependencies
+  apt:
+    name:
+      - build-essential
+      - pkg-config
+      - libssl-dev
+      - curl
+      - python3-pip
+    state: present
+    update_cache: yes
+  become: yes
+
+- name: Install redis-py via pip
+  pip:
+    name: redis
+    executable: pip3
+    state: latest
+  become: yes
+
+- name: Check current Redis version
+  shell: "redis-server --version | grep -oP 'v=\\K[0-9.]+' || echo 'none'"
+  register: current_redis_version
+  ignore_errors: yes
+
+- name: Download Redis source
+  get_url:
+    url: "https://download.redis.io/releases/redis-{{ redis_version }}.tar.gz"
+    dest: "/tmp/redis-{{ redis_version }}.tar.gz"
+  when: current_redis_version.stdout != redis_version
+
+- name: Extract Redis source
+  unarchive:
+    src: "/tmp/redis-{{ redis_version }}.tar.gz"
+    dest: "/tmp"
+    remote_src: yes
+  when: current_redis_version.stdout != redis_version
+
+- name: Build Redis
+  command: make
+  args:
+    chdir: "/tmp/redis-{{ redis_version }}"
+    creates: "/tmp/redis-{{ redis_version }}/src/redis-server"
+  when: current_redis_version.stdout != redis_version
+
+- name: Install Redis
+  command: make install
+  args:
+    chdir: "/tmp/redis-{{ redis_version }}"
+  become: yes
+  when: current_redis_version.stdout != redis_version
+
+- name: Create Redis config directory
+  file:
+    path: /etc/redis
+    state: directory
+    mode: '0755'
+  become: yes
+
+- name: Create Redis data directory
+  file:
+    path: /var/lib/redis
+    state: directory
+    mode: '0755'
+  become: yes
+
+- name: Create Redis log file
+  file:
+    path: /var/log/redis.log
+    state: touch
+    mode: '0644'
+  become: yes
+
+- name: Template Redis config
+  template:
+    src: redis.conf.j2
+    dest: /etc/redis/redis.conf
+  become: yes
+
+- name: Stop existing Redis (if any)
+  shell: "pkill redis-server || true"
+  become: yes
+
+- name: Start Redis
+  shell: "redis-server /etc/redis/redis.conf --daemonize yes"
+  become: yes
+
+- name: Wait for Redis to start
+  wait_for:
+    host: "{{ internal_ip }}"
+    port: 6379
+    timeout: 30

@@ -1,0 +1,15 @@
+port 6379
+bind {{ internal_ip }}
+protected-mode no
+cluster-enabled yes
+cluster-config-file nodes.conf
+cluster-node-timeout 5000
+appendonly yes
+dir /var/lib/redis
+logfile /var/log/redis.log
+daemonize yes
+{% if redis_version is version('7.0.0', '>=') %}
+cluster-announce-ip {{ internal_ip }}
+cluster-announce-port 6379
+cluster-announce-bus-port 16379
+{% endif %}

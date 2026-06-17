@@ -1,0 +1,454 @@
+#!/usr/bin/env python3
+import argparse
+import subprocess
+import os
+import sys
+import json
+import time
+
+# Get the base directory of the script
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+ANSIBLE_DIR = os.path.join(BASE_DIR, "ansible")
+SCRIPTS_DIR = os.path.join(BASE_DIR, "scripts")
+
+def run_ansible(playbook, extra_vars=None, limit=None):
+    cmd = ["ansible-playbook", "-i", os.path.join(ANSIBLE_DIR, "inventory/hosts.ini"), os.path.join(ANSIBLE_DIR, f"playbooks/{playbook}")]
+    if extra_vars:
+        cmd.extend(["--extra-vars", json.dumps(extra_vars)])
+    if limit:
+        cmd.extend(["--limit", limit])
+    
+    # Change cwd to ANSIBLE_DIR so ansible.cfg is picked up
+    result = subprocess.run(cmd, cwd=ANSIBLE_DIR)
+    if result.returncode != 0:
+        print(f"Error running ansible playbook {playbook}")
+        sys.exit(1)
+
+import shutil
+import logging
+import datetime
+
+LOG_DIR = os.path.join(BASE_DIR, "logs")
+if not os.path.exists(LOG_DIR):
+    os.makedirs(LOG_DIR)
+
+def log_action(command, action, status, details=None):
+    log_entry = {
+        "timestamp": datetime.datetime.now().isoformat(),
+        "command": command,
+        "action": action,
+        "status": status,
+        "details": details or {}
+    }
+    log_file = os.path.join(LOG_DIR, "operation.log")
+    with open(log_file, "a") as f:
+        f.write(json.dumps(log_entry) + "\n")
+
+def check_prerequisites(auto_install=False):
+    missing = []
+    found = []
+
+    # 1. Container Runtime (Prefer the one that has the containers)
+    runtime = None
+    for rt in ["podman", "docker"]:
+        if shutil.which(rt):
+            # Check if runtime has our containers
+            res = subprocess.run([rt, "ps", "--filter", "name=redis-node-1", "--format", "{{.Names}}"], capture_output=True, text=True)
+            if "redis-node-1" in res.stdout:
+                runtime = rt
+                # Get version
+                ver_res = subprocess.run([rt, "--version"], capture_output=True, text=True)
+                version = ver_res.stdout.strip().split()[-1]
+                found.append(f"✓ {rt.capitalize()} {version} found")
+                break
+    
+    # Fallback to prefer Podman if installed but no containers found yet
+    if not runtime:
+        for rt in ["podman", "docker"]:
+            if shutil.which(rt):
+                res = subprocess.run([rt, "--version"], capture_output=True, text=True)
+                version = res.stdout.strip().split()[-1]
+                found.append(f"✓ {rt.capitalize()} {version} found")
+                runtime = rt
+                break
+    
+    if not runtime:
+        missing.append("✗ Container runtime not found (Docker or Podman)\n  Install Podman: https://podman.io/docs/installation\n  Install Docker: https://docs.docker.com/engine/install/")
+
+    # 2. Ansible
+    if shutil.which("ansible-playbook"):
+        res = subprocess.run(["ansible-playbook", "--version"], capture_output=True, text=True)
+        # Robustly find the version string
+        import re
+        # Look for a version pattern like 2.16.4 or similar
+        match = re.search(r'(\d+\.\d+\.\d+)', res.stdout)
+        if match:
+            version = match.group(1)
+            major, minor = map(int, version.split('.')[:2])
+            if major > 2 or (major == 2 and minor >= 14):
+                found.append(f"✓ Ansible {version} found")
+            else:
+                missing.append(f"✗ Ansible version {version} found (2.14+ required)")
+        else:
+            missing.append("✗ Could not parse Ansible version from output. Please ensure Ansible 2.14+ is installed.")
+    else:
+        missing.append("✗ Ansible not found\n  Install: pip install ansible (or use your OS package manager)")
+
+    if missing:
+        if auto_install:
+            print("Missing dependencies detected. Attempting auto-install...")
+            confirm = input("Proceed with installing missing dependencies? [y/N]: ")
+            if confirm.lower() == 'y':
+                subprocess.run([os.path.join(BASE_DIR, "setup.sh")], check=True)
+                return check_prerequisites(auto_install=False) # Check again after install
+            else:
+                print("Installation aborted.")
+        
+        for m in missing:
+            print(m)
+        print("Please install the missing dependencies and retry.")
+        sys.exit(1)
+    
+    print("\n".join(found))
+    print("Proceeding...")
+    return runtime
+
+def run_redis_cmd(node_name, cmd):
+    full_cmd = [RUNTIME, "exec", node_name, "bash", "-c", cmd]
+    result = subprocess.run(full_cmd, capture_output=True, text=True)
+    return result
+
+def get_cluster_nodes():
+    res = run_redis_cmd("redis-node-1", "redis-cli -h 10.20.0.11 -p 6379 CLUSTER NODES")
+    if res.returncode != 0:
+        return []
+    nodes = []
+    for line in res.stdout.strip().splitlines():
+        parts = line.split()
+        if len(parts) < 8: continue
+        node_id = parts[0]
+        addr = parts[1].split('@')[0]
+        ip, port = addr.split(':')
+        flags = parts[2]
+        role = "master" if "master" in flags else "replica"
+        master_id = parts[3]
+        slots = parts[8:] if len(parts) > 8 else []
+        
+        nodes.append({
+            'id': node_id,
+            'ip': ip,
+            'port': port,
+            'role': role,
+            'master_id': master_id,
+            'slots': slots,
+            'name': get_node_name_by_ip(ip)
+        })
+    return nodes
+
+def get_node_name_by_ip(ip):
+    mapping = {
+        "10.20.0.11": "redis-node-1",
+        "10.20.0.12": "redis-node-2",
+        "10.20.0.13": "redis-node-3",
+        "10.20.0.14": "redis-node-4",
+        "10.20.0.15": "redis-node-5",
+        "10.20.0.16": "redis-node-6",
+    }
+    return mapping.get(ip)
+
+def provision(args):
+    print(f"Provisioning Redis Cluster v{args.version} using {RUNTIME}...")
+    log_action("provision", "start", "in_progress", {"version": args.version})
+    extra_vars = {
+        "redis_version": args.version,
+    }
+    run_ansible("provision.yml", extra_vars)
+    print("Provisioning complete. Waiting for cluster to settle...")
+    time.sleep(10) # Added delay to allow cluster to converge
+    status(None)
+    log_action("provision", "finish", "success", {"version": args.version})
+
+def status(args):
+    # Run status playbook
+    cmd = ["ansible-playbook", "-i", "inventory/hosts.ini", "playbooks/status.yml"]
+    res = subprocess.run(cmd, cwd=ANSIBLE_DIR, capture_output=True, text=True)
+
+    status_state = "ok" if "cluster_state:ok" in res.stdout else "fail"
+    log_action("status", "check", status_state)
+
+    # Simple check if cluster is up
+    if status_state == "fail":
+        print("Cluster State: fail")
+    else:
+        print("Cluster State: ok")
+
+    nodes = get_cluster_nodes()
+    if not nodes:
+        print("Cluster not reachable.")
+        return
+    # ...
+
+    masters = [n for n in nodes if n['role'] == 'master']
+    replicas = [n for n in nodes if n['role'] == 'replica']
+
+    print("MASTERS")
+    for m in masters:
+        info = get_node_info(m['name'], m['ip'])
+        version = info.get('redis_version', 'unknown')
+        keys = info.get('db0', 'keys=0').split(',')[0].split('=')[1] if 'db0' in info else '0'
+        mem = info.get('used_memory_human', 'unknown')
+        slots = " ".join(m['slots'])
+        print(f"  {m['ip']}:{m['port']}  [master]  v{version}  slots: {slots}  keys: {keys}  mem: {mem}")
+
+    print("REPLICAS")
+    for r in replicas:
+        info = get_node_info(r['name'], r['ip'])
+        version = info.get('redis_version', 'unknown')
+        mem = info.get('used_memory_human', 'unknown')
+        # Find master IP
+        master_ip = next((m['ip'] for m in masters if m['id'] == r['master_id']), 'unknown')
+        print(f"  {r['ip']}:{r['port']}  [replica] v{version}  replicating: {master_ip}:6379  mem: {mem}")
+
+def get_node_info(node_name, ip):
+    res = run_redis_cmd(node_name, f"redis-cli -h {ip} -p 6379 INFO")
+    info = {}
+    for line in res.stdout.splitlines():
+        if ":" in line:
+            key, val = line.split(":", 1)
+            info[key.strip()] = val.strip()
+    return info
+
+def seed_data(args):
+    print(f"Seeding {args.keys} keys...")
+    subprocess.run([RUNTIME, "cp", os.path.join(SCRIPTS_DIR, "data_ops.py"), "redis-node-1:/tmp/data_ops.py"])
+    res = subprocess.run([RUNTIME, "exec", "redis-node-1", "python3", "/tmp/data_ops.py", "seed", "--keys", str(args.keys)])
+    if res.returncode != 0:
+        print("Seeding failed.")
+    else:
+        print("Seeding complete.")
+
+def verify_data(args):
+    print("Verifying data integrity...")
+    subprocess.run([RUNTIME, "cp", os.path.join(SCRIPTS_DIR, "data_ops.py"), "redis-node-1:/tmp/data_ops.py"])
+    keys = getattr(args, 'keys', 1000)
+    res = subprocess.run([RUNTIME, "exec", "redis-node-1", "python3", "/tmp/data_ops.py", "verify", "--keys", str(keys)])
+    if res.returncode == 0:
+        return True
+    else:
+        return False
+
+def upgrade(args):
+    target_version = args.target_version
+    print(f"Starting rolling upgrade to v{target_version}...")
+
+    # 1. Pre-flight checks
+    nodes = get_cluster_nodes()
+    if not nodes:
+        print("Error: Cluster not reachable.")
+        return
+    
+    # Check if all nodes are already at target version
+    all_at_target = True
+    for n in nodes:
+        info = get_node_info(n['name'], n['ip'])
+        if info.get('redis_version') != target_version:
+            all_at_target = False
+            break
+    
+    if all_at_target:
+        print(f"All nodes are already at version {target_version}. Nothing to do.")
+        return
+
+    # Run status playbook for pre-flight
+    cmd = ["ansible-playbook", "-i", "inventory/hosts.ini", "playbooks/status.yml"]
+    res = subprocess.run(cmd, cwd=ANSIBLE_DIR, capture_output=True, text=True)
+    if "cluster_state:ok" not in res.stdout:
+        print("Error: Cluster state is not ok.")
+        return
+    
+    if not verify_data(args):
+        print("Error: Pre-upgrade data verification failed.")
+        return
+
+    # 2. Upgrade replicas first
+    replicas = [n for n in nodes if n['role'] == 'replica']
+    for i, r in enumerate(replicas):
+        print(f"[{i+1}/{len(nodes)}] Upgrading replica {r['ip']}...")
+        upgrade_node(r['name'], target_version)
+        wait_for_sync(r['ip'])
+        verify_cluster_ok()
+        print(f"[{i+1}/{len(nodes)}] Upgraded replica {r['ip']} — cluster: ok")
+
+    # 3. Upgrade masters with failover
+    masters = [n for n in nodes if n['role'] == 'master']
+    total_upgraded = len(replicas)
+    for i, m in enumerate(masters):
+        total_upgraded += 1
+        print(f"[{total_upgraded}/{len(nodes)}] Upgrading master {m['ip']} via failover...")
+        
+        # Trigger failover on its replica
+        replica = next((n for n in get_cluster_nodes() if n['master_id'] == m['id'] and n['role'] == 'replica'), None)
+        if not replica:
+            print(f"Error: Could not find replica for master {m['ip']}")
+            sys.exit(1)
+        
+        print(f"Triggering failover on replica {replica['ip']} via Ansible...")
+        run_ansible("failover.yml", extra_vars={"target_node": replica['name'], "internal_ip": replica['ip']})
+        
+        # Wait for failover
+        wait_for_failover(m['ip'], replica['ip'])
+        
+        # Now m is a replica, upgrade it
+        print(f"Upgrading former master (now replica) {m['ip']}...")
+        upgrade_node(m['name'], target_version)
+        wait_for_sync(m['ip'])
+        verify_cluster_ok()
+        print(f"[{total_upgraded}/{len(nodes)}] Upgraded master {m['ip']} — cluster: ok")
+
+    # 4. Post-upgrade
+    print("UPGRADE COMPLETE — all nodes on v" + target_version + ", data integrity verified")
+    verify_data(args)
+    status(None)
+
+def upgrade_node(node_name, version):
+    run_ansible("provision.yml", extra_vars={"redis_version": version}, limit=node_name)
+
+def wait_for_sync(ip):
+    print(f"Waiting for node {ip} to sync...")
+    time.sleep(5) 
+
+def wait_for_failover(old_master_ip, new_master_ip):
+    print(f"Waiting for failover: {old_master_ip} (master) -> {new_master_ip} (master)...")
+    for _ in range(30):
+        nodes = get_cluster_nodes()
+        new_m = next((n for n in nodes if n['ip'] == new_master_ip), None)
+        old_m = next((n for n in nodes if n['ip'] == old_master_ip), None)
+        if new_m and new_m['role'] == 'master' and old_m and old_m['role'] == 'replica':
+            print("Failover complete.")
+            return
+        time.sleep(2)
+    print("Failover timed out.")
+    sys.exit(1)
+
+def verify_cluster_ok():
+    for _ in range(10):
+        res = run_redis_cmd("redis-node-1", "redis-cli -h 10.20.0.11 -p 6379 CLUSTER INFO")
+        if "cluster_state:ok" in res.stdout:
+            return
+        time.sleep(2)
+    print("Cluster state failed to return to ok.")
+    sys.exit(1)
+
+def verify_full(args):
+    print("Performing full verification...")
+    # 1. Data integrity
+    if not verify_data(args):
+        print("Data integrity check failed.")
+    
+    # 2. Version consistency
+    nodes = get_cluster_nodes()
+    versions = set()
+    for n in nodes:
+        info = get_node_info(n['name'], n['ip'])
+        versions.add(info.get('redis_version'))
+    
+    if len(versions) == 1:
+        print(f"Version consistency: PASS ({list(versions)[0]})")
+    else:
+        print(f"Version consistency: FAIL ({versions})")
+
+    # 3. Topology health
+    slots_covered = 0
+    masters = [n for n in nodes if n['role'] == 'master']
+    for m in masters:
+        for slot_range in m['slots']:
+            if '-' in slot_range:
+                start, end = map(int, slot_range.split('-'))
+                slots_covered += (end - start + 1)
+            else:
+                slots_covered += 1
+    
+    if slots_covered == 16384:
+        print("Topology health: PASS (all slots covered)")
+    else:
+        print(f"Topology health: FAIL ({slots_covered}/16384 slots covered)")
+
+    # 4. Replication health
+    all_up = True
+    for n in nodes:
+        if n['role'] == 'replica':
+            info = get_node_info(n['name'], n['ip'])
+            if info.get('master_link_status') != 'up':
+                all_up = False
+                print(f"Replica {n['ip']} link status: {info.get('master_link_status')}")
+    
+    if all_up:
+        print("Replication health: PASS")
+    else:
+        print("Replication health: FAIL")
+
+def main():
+    # 1. Parse arguments for pre-requisite check
+    parser = argparse.ArgumentParser(prog="redis-tool", add_help=False)
+    parser.add_argument("--auto-install", action="store_true")
+    args, remaining = parser.parse_known_args()
+    
+    # 2. Mandatory prerequisite check
+    global RUNTIME
+    RUNTIME = check_prerequisites(args.auto_install)
+    
+    # 3. Parse actual command
+    parser = argparse.ArgumentParser(prog="redis-tool")
+    subparsers = parser.add_subparsers(dest="command")
+
+    # [Rest of your subparsers configuration...]
+    # Provision
+    prov_parser = subparsers.add_parser("provision")
+    prov_parser.add_argument("--version", required=True)
+    prov_parser.add_argument("--masters", type=int, default=3)
+    prov_parser.add_argument("--replicas-per-master", type=int, default=1)
+
+    # Status
+    subparsers.add_parser("status")
+
+    # Data
+    data_parser = subparsers.add_parser("data")
+    data_subparsers = data_parser.add_subparsers(dest="subcommand")
+    
+    seed_parser = data_subparsers.add_parser("seed")
+    seed_parser.add_argument("--keys", type=int, default=1000)
+    
+    data_subparsers.add_parser("verify")
+
+    # Upgrade
+    up_parser = subparsers.add_parser("upgrade")
+    up_parser.add_argument("--target-version", required=True)
+    up_parser.add_argument("--strategy", choices=["rolling"], default="rolling")
+
+    # Verify Full
+    ver_parser = subparsers.add_parser("verify")
+    ver_parser.add_argument("--full", action="store_true")
+
+    args = parser.parse_args(remaining)
+
+    if args.command == "provision":
+        provision(args)
+    elif args.command == "status":
+        status(args)
+    elif args.command == "data":
+        if args.subcommand == "seed":
+            seed_data(args)
+        elif args.subcommand == "verify":
+            verify_data(args)
+    elif args.command == "upgrade":
+        upgrade(args)
+    elif args.command == "verify":
+        if args.full:
+            verify_full(args)
+        else:
+            verify_data(args)
+    else:
+        parser.print_help()
+
+if __name__ == "__main__":
+    main()

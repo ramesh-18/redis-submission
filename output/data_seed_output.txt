@@ -1,0 +1,23 @@
+
+---------------------------------------------./redis-tool data seed --keys 1000
+
+✓ Docker d1c06ef found
+✓ Ansible 2.20.1 found
+Proceeding...
+Seeding 1000 keys...
+Successfully copied 2.08kB (transferred 4.1kB) to redis-node-1:/tmp/data_ops.py
+Total keys inserted: 1000
+Distribution across masters:
+  10.20.0.11:6379: 334 keys
+  10.20.0.12:6379: 324 keys
+  10.20.0.13:6379: 342 keys
+Seeding complete.
+
+
+--------------------------------------------./redis-tool data verify
+✓ Docker d1c06ef found
+✓ Ansible 2.20.1 found
+Proceeding...
+Verifying data integrity...
+Successfully copied 2.08kB (transferred 4.1kB) to redis-node-1:/tmp/data_ops.py
+PASS — 1000/1000 keys verified

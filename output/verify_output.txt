@@ -1,0 +1,11 @@
+------------------------------------------------./redis-tool verify --full
+✓ Docker d1c06ef found
+✓ Ansible 2.20.1 found
+Proceeding...
+Performing full verification...
+Verifying data integrity...
+Successfully copied 2.08kB (transferred 4.1kB) to redis-node-1:/tmp/data_ops.py
+PASS — 1000/1000 keys verified
+Version consistency: PASS (7.2.6)
+Topology health: PASS (all slots covered)
+Replication health: PASS

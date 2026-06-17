@@ -1,0 +1,5 @@
+---
+- hosts: "{{ target_node }}"
+  tasks:
+    - name: Trigger failover
+      shell: redis-cli -h {{ internal_ip }} -p 6379 CLUSTER FAILOVER
