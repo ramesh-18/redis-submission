@@ -70,6 +70,7 @@ Performs a zero-downtime rolling upgrade to the target version.
 ```bash
 ./redis-tool upgrade --target-version 7.2.6
 ```
+*Note: This command is idempotent; if all nodes are already running the target version, the tool will exit without performing any actions.*
 
 ### 6. Full Verification
 Performs a comprehensive health check.
